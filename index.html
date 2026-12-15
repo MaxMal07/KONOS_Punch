@@ -203,7 +203,7 @@ const store = DEMO ? demoStore() : graphStore();
 const params = new URLSearchParams(location.search);
 let timer = null;
 
-function show(...nodes) { clearInterval(timer); $app.replaceChildren(...nodes); }
+function show(...nodes) { clearInterval(timer); $app.replaceChildren(...nodes.filter(n => n != null)); }
 function showError(e) {
   console.error(e);
   show(el("div", { class: "err" }, e.message || String(e)),
@@ -216,13 +216,29 @@ function go(sa) {
 }
 window.addEventListener("popstate", () => route());
 
+// Excel can serve a read that does not yet include a write made a moment ago.
+// Keep this device's recent writes and overlay them on every log read.
+const recent = { opened: [], closed: {} };
+async function readLog() {
+  const log = await store.log();
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  recent.opened = recent.opened.filter(r => r._at > cutoff);
+  for (const r of recent.opened)
+    if (!log.some(x => String(x.ID) === r.ID)) log.push(Object.assign({ _index: -1 }, r));
+  for (const r of log) {
+    const c = recent.closed[String(r.ID)];
+    if (c && isBlank(r.Sortie)) { r.Sortie = c.Sortie; r.Duree_h = c.Duree_h; }
+  }
+  return log;
+}
+
 function openPunch(log, sa, machine, user) {
   return log.find(r => !isBlank(r.ID) && normNum(r.Numero) === sa && String(r.Machine) === machine &&
                        String(r.Employe) === user && isBlank(r.Sortie));
 }
 
 async function viewHome() {
-  const [suivi, log] = await Promise.all([store.suivi(), store.log()]);
+  const [suivi, log] = await Promise.all([store.suivi(), readLog()]);
   const user = store.userName();
   const seen = new Set(), subs = [];
   for (const r of suivi) { const n = normNum(r.Numero); if (!seen.has(n)) { seen.add(n); subs.push({ n, s: r.Systeme }); } }
@@ -244,7 +260,7 @@ async function viewHome() {
 }
 
 async function viewSub(sa) {
-  const [machines, suivi, log] = await Promise.all([store.machines(), store.suivi(), store.log()]);
+  const [machines, suivi, log] = await Promise.all([store.machines(), store.suivi(), readLog()]);
   const user = store.userName();
   const info = suivi.find(r => normNum(r.Numero) === sa);
   if (!info) throw new Error("Sous-ensemble " + sa + " introuvable dans l'onglet Suivi du fichier Excel.");
@@ -272,8 +288,12 @@ async function viewSub(sa) {
       const btn = el("button", { class: "in", onclick: async () => {
         btn.disabled = true; btn.textContent = "Enregistrement…";
         try {
+          // Check a fresh log first so a stale screen cannot open a second punch.
+          if (openPunch(await readLog(), sa, machine, user)) { await viewSub(sa); return; }
           const now = new Date();
-          await store.addLog([String(now.getTime()) + "-" + Math.floor(Math.random() * 1e4), sa, machine, user, toSerial(now), "", ""]);
+          const id = String(now.getTime()) + "-" + Math.floor(Math.random() * 1e4);
+          await store.addLog([id, sa, machine, user, toSerial(now), "", ""]);
+          recent.opened.push({ ID: id, Numero: sa, Machine: machine, Employe: user, Entree: toSerial(now), Sortie: "", Duree_h: "", _at: Date.now() });
           await viewSub(sa);
         } catch (e) { showError(e); }
       } }, "PUNCH-IN");
@@ -292,12 +312,18 @@ async function viewSub(sa) {
       btn.disabled = true; btn.textContent = "Enregistrement…";
       try {
         // Re-read the log so the row index is current even if other people punched meanwhile.
-        const fresh = (await store.log()).find(r => String(r.ID) === String(open.ID));
-        if (!fresh) throw new Error("Ligne de punch introuvable dans le Log.");
+        // The row index must come from Excel itself; retry while a just-written row is not readable yet.
+        let fresh = null;
+        for (let i = 0; i < 6 && !fresh; i++) {
+          if (i) await new Promise(ok => setTimeout(ok, 1500));
+          fresh = (await store.log()).find(r => String(r.ID) === String(open.ID));
+        }
+        if (!fresh) throw new Error("Ligne de punch introuvable dans le Log. Réessayez dans quelques secondes.");
         if (!isBlank(fresh.Sortie)) throw new Error("Ce punch est déjà fermé.");
         const out = toSerial(new Date());
         const hours = Math.round((out - startSerial) * 24 * 100) / 100;
         await store.closeLog(fresh._index, out, hours);
+        recent.closed[String(open.ID)] = { Sortie: out, Duree_h: hours };
         viewDone(sa, String(info.Systeme), machine, hours);
       } catch (e) { showError(e); }
     } }, "PUNCH-OUT");
