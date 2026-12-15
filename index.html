@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KONOS — Punch d'assemblage</title>
+<style>
+  :root { --ink:#14181d; --muted:#5b6673; --line:#d9dee4; --bg:#f3f5f7; --card:#fff;
+          --go:#17803d; --stop:#b3261e; --accent:#0b4f8a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Arial, Helvetica, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:var(--ink); color:#fff; padding:14px 16px; display:flex; justify-content:space-between; align-items:center; }
+  header b { letter-spacing:.08em; }
+  header span { font-size:13px; opacity:.8; }
+  main { max-width:520px; margin:0 auto; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:14px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 10px; color:var(--muted); font-weight:normal; }
+  .num { font-family: "Courier New", monospace; font-size:26px; font-weight:bold; letter-spacing:.04em; }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }
+  select { width:100%; font-size:18px; padding:12px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  button { width:100%; font-size:22px; font-weight:bold; padding:22px; border:0; border-radius:12px; color:#fff; cursor:pointer; }
+  button:disabled { opacity:.5; }
+  .in { background:var(--go); } .out { background:var(--stop); } .plain { background:var(--accent); font-size:17px; padding:14px; }
+  .link { background:none; color:var(--accent); font-size:15px; font-weight:normal; padding:10px; text-decoration:underline; }
+  .big { font-size:40px; font-weight:bold; font-variant-numeric: tabular-nums; margin:6px 0 2px; }
+  .muted { color:var(--muted); font-size:14px; }
+  .err { background:#fdecea; border:1px solid #f1b5b0; color:#7a1a14; padding:12px; border-radius:8px; margin-bottom:14px; font-size:14px; }
+  .demo { background:#fff4d6; border-bottom:1px solid #e6cf8a; padding:8px 16px; font-size:13px; text-align:center; }
+  ul.list { list-style:none; margin:0; padding:0; }
+  ul.list li { border-top:1px solid var(--line); }
+  ul.list li:first-child { border-top:0; }
+  ul.list a { display:flex; justify-content:space-between; gap:10px; padding:12px 2px; color:var(--ink); text-decoration:none; }
+  ul.list a code { font-family:"Courier New", monospace; font-weight:bold; }
+  .qrgrid { display:grid; grid-template-columns:repeat(3, 1fr); gap:14px; }
+  .qrcell { background:#fff; border:1px solid var(--line); border-radius:8px; padding:10px; text-align:center; font-size:12px; }
+  .qrcell img { width:100%; height:auto; image-rendering:pixelated; }
+  @media print { header, .noprint, .demo { display:none; } body { background:#fff; } main { max-width:none; } }
+</style>
+</head>
+<body>
+<header><b>KONOS</b><span id="who"></span></header>
+<div id="demo" class="demo" hidden>MODE DÉMO — rien n'est enregistré. Remplir CONFIG dans le fichier pour brancher Microsoft 365.</div>
+<main id="app"><div class="card">Chargement…</div></main>
+
+<script>
+"use strict";
+/* =====================================================================
+   CONFIG — the only block to edit after the Entra app registration.
+   Leave clientId empty to run in demo mode (in-memory data, nothing saved).
+   ===================================================================== */
+const CONFIG = {
+  clientId: "",          // Entra "Application (client) ID"
+  tenantId: "9ed5ba19-1d86-4624-87cf-6f3ce88d55b1",          // Entra "Directory (tenant) ID"
+  // Workbook location. Use driveId + itemId (preferred) OR workbookUrl (SharePoint link to the file).
+  driveId: "b!OVI5-dbOJ0Sg2Jk8xt9zCUqL8RU89jhMmX5Q6EMEDx_7xenSH62cS4c-u8OftWu9",
+  itemId: "01QIHDNFIEWE2HDUGHTRFYFZCARVKS2KHW",
+  workbookUrl: "",
+  scopes: ["Files.ReadWrite.All"],
+  msalCdn: "https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js",
+  qrCdn: "https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"
+};
+
+/* ---------- helpers ---------- */
+const $app = document.getElementById("app");
+const pad2 = n => String(n).padStart(2, "0");
+const normNum = v => String(v == null ? "" : v).trim().padStart(9, "0");
+const isBlank = v => v === null || v === undefined || v === "";
+
+// JS Date (local wall clock) -> Excel serial date number
+function toSerial(d) {
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()) / 86400000 + 25569;
+}
+// Excel serial -> "HH:MM YYYY-MM-DD"
+function fmtSerial(s) {
+  const d = new Date(Math.round((s - 25569) * 86400000));
+  return pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes()) + " " +
+         d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
+}
+function fmtHours(h) {
+  if (isBlank(h) || isNaN(h)) return "S. O.";
+  const neg = h < 0, m = Math.round(Math.abs(h) * 60);
+  return (neg ? "-" : "") + Math.floor(m / 60) + " h " + pad2(m % 60);
+}
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  return pad2(Math.floor(sec / 3600)) + ":" + pad2(Math.floor(sec / 60) % 60) + ":" + pad2(sec % 60);
+}
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const k in (attrs || {})) {
+    if (k === "class") e.className = attrs[k];
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), attrs[k]);
+    else if (attrs[k] !== false && attrs[k] != null) e.setAttribute(k, attrs[k]);
+  }
+  for (const kid of kids.flat()) if (kid != null) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return e;
+}
+function loadScript(src) {
+  return new Promise((ok, ko) => {
+    const s = document.createElement("script");
+    s.src = src; s.onload = ok; s.onerror = () => ko(new Error("Impossible de charger " + src));
+    document.head.append(s);
+  });
+}
+// Turn a table range (header row + data rows) into objects keyed by header name.
+function rowsToObjects(values) {
+  if (!values || !values.length) return [];
+  const head = values[0].map(String);
+  return values.slice(1).map((r, i) => {
+    const o = { _index: i };                 // zero-based index among the table's data rows
+    head.forEach((h, j) => { o[h] = r[j]; });
+    return o;
+  });
+}
+
+/* ---------- data store: Microsoft Graph (Excel on SharePoint/OneDrive) ---------- */
+function graphStore() {
+  let pca = null, account = null;
+
+  function base() {
+    if (CONFIG.driveId && CONFIG.itemId)
+      return "https://graph.microsoft.com/v1.0/drives/" + CONFIG.driveId + "/items/" + CONFIG.itemId + "/workbook";
+    const b64 = btoa(unescape(encodeURIComponent(CONFIG.workbookUrl)))
+      .replace(/=+$/, "").replace(/\//g, "_").replace(/\+/g, "-");
+    return "https://graph.microsoft.com/v1.0/shares/u!" + b64 + "/driveItem/workbook";
+  }
+  async function token() {
+    const req = { scopes: CONFIG.scopes, account };
+    try { return (await pca.acquireTokenSilent(req)).accessToken; }
+    catch (e) { await pca.acquireTokenRedirect(req); throw new Error("Redirection vers la connexion Microsoft…"); }
+  }
+  async function call(method, path, body) {
+    const res = await fetch(base() + path, {
+      method,
+      headers: { "Authorization": "Bearer " + await token(), "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (!res.ok) {
+      let msg = res.status + " " + res.statusText;
+      try { msg = (await res.json()).error.message || msg; } catch (_) {}
+      throw new Error("Excel : " + msg);
+    }
+    return res.status === 204 ? null : res.json();
+  }
+  const table = async name => rowsToObjects((await call("GET", "/tables('" + name + "')/range?$select=values")).values);
+
+  return {
+    async init() {
+      await loadScript(CONFIG.msalCdn);
+      pca = new msal.PublicClientApplication({
+        auth: {
+          clientId: CONFIG.clientId,
+          authority: "https://login.microsoftonline.com/" + CONFIG.tenantId,
+          redirectUri: location.origin + location.pathname
+        },
+        cache: { cacheLocation: "localStorage" }
+      });
+      const result = await pca.handleRedirectPromise();
+      account = (result && result.account) || pca.getAllAccounts()[0] || null;
+      return !!account;
+    },
+    login() { return pca.loginRedirect({ scopes: CONFIG.scopes }); },
+    logout() { return pca.logoutRedirect({ account }); },
+    userName() { return account ? (account.name || account.username) : ""; },
+    machines: async () => (await table("tblMachines")).map(r => r.Machine).filter(v => !isBlank(v)).map(String),
+    suivi: () => table("tblSuivi"),
+    log: () => table("tblLog"),
+    addLog: row => call("POST", "/tables('tblLog')/rows", { values: [row] }),
+    // null cells are left unchanged by Graph
+    closeLog: (index, sortie, duree) =>
+      call("PATCH", "/tables('tblLog')/rows/itemAt(index=" + index + ")", { values: [[null, null, null, null, null, sortie, duree]] })
+  };
+}
+
+/* ---------- data store: demo (in memory, same shape as the workbook) ---------- */
+function demoStore() {
+  const subs = [["050010000","Interface opérateur",30],["050020000","Attache côté camion",30],
+    ["050030000","Attache côté machine / portique",45],["050040000","Chariot transversal",65],
+    ["050050000","Barre de percussion",5],["050060000","Axe vertical",90],
+    ["050070000","Cage d’ascenseur et rouleaux",115],["050080000","Câblage transversal",20],
+    ["050090000","Câblage vertical",10],["050100000","Bloc d’alimentation et batteries",20],
+    ["050110000","Câblage électrique général",50],["050120000","Lecture de vitesse du camion",2],
+    ["050130000","Cabine",20],["050140000","Boîtier de commande",80],["050150000","Vérins de remorque",""]];
+  const machines = [1,2,3,4,5].map(i => "Bêta 1 Machine " + i);
+  const log = [];
+  return {
+    init: async () => true, login() {}, logout() {}, userName: () => "Utilisateur démo",
+    machines: async () => machines.slice(),
+    suivi: async () => machines.flatMap(m => subs.map(([n, s, h]) => {
+      const spent = log.filter(r => r.Numero === n && r.Machine === m && !isBlank(r.Duree_h)).reduce((a, r) => a + r.Duree_h, 0);
+      return { Numero: n, Systeme: s, Machine: m, Estime_h: h, Passe_h: spent, Restant_h: h === "" ? "" : h - spent };
+    })),
+    log: async () => log.map((r, i) => Object.assign({}, r, { _index: i })),
+    addLog: async ([ID, Numero, Machine, Employe, Entree, Sortie, Duree_h]) => { log.push({ ID, Numero, Machine, Employe, Entree, Sortie, Duree_h }); },
+    closeLog: async (index, sortie, duree) => { log[index].Sortie = sortie; log[index].Duree_h = duree; }
+  };
+}
+
+/* ---------- app ---------- */
+const DEMO = !CONFIG.clientId;
+const store = DEMO ? demoStore() : graphStore();
+const params = new URLSearchParams(location.search);
+let timer = null;
+
+function show(...nodes) { clearInterval(timer); $app.replaceChildren(...nodes); }
+function showError(e) {
+  console.error(e);
+  show(el("div", { class: "err" }, e.message || String(e)),
+       el("button", { class: "plain", onclick: () => location.reload() }, "Réessayer"));
+}
+function go(sa) {
+  const url = location.pathname + (sa ? "?sa=" + encodeURIComponent(sa) : "");
+  history.pushState(null, "", url);
+  route();
+}
+window.addEventListener("popstate", () => route());
+
+function openPunch(log, sa, machine, user) {
+  return log.find(r => !isBlank(r.ID) && normNum(r.Numero) === sa && String(r.Machine) === machine &&
+                       String(r.Employe) === user && isBlank(r.Sortie));
+}
+
+async function viewHome() {
+  const [suivi, log] = await Promise.all([store.suivi(), store.log()]);
+  const user = store.userName();
+  const seen = new Set(), subs = [];
+  for (const r of suivi) { const n = normNum(r.Numero); if (!seen.has(n)) { seen.add(n); subs.push({ n, s: r.Systeme }); } }
+  const mine = log.filter(r => !isBlank(r.ID) && String(r.Employe) === user && isBlank(r.Sortie));
+  show(
+    mine.length ? el("div", { class: "card" }, el("h2", null, "Punch en cours"),
+      el("ul", { class: "list" }, mine.map(r => el("li", null,
+        el("a", { href: "?sa=" + normNum(r.Numero), onclick: ev => { ev.preventDefault(); localStorage.setItem("konos.machine", String(r.Machine)); go(normNum(r.Numero)); } },
+          el("code", null, normNum(r.Numero)), el("span", null, String(r.Machine) + " — depuis " + fmtSerial(Number(r.Entree)))))))) : null,
+    el("div", { class: "card" }, el("h1", null, "Scannez un code QR"),
+      el("p", { class: "muted" }, "Ouvrez l'appareil photo du cellulaire et visez l'étiquette du sous-ensemble. Ou choisissez-le dans la liste :"),
+      el("ul", { class: "list" }, subs.map(x => el("li", null,
+        el("a", { href: "?sa=" + x.n, onclick: ev => { ev.preventDefault(); go(x.n); } },
+          el("code", null, x.n), el("span", null, String(x.s))))))),
+    el("div", { class: "noprint" },
+      el("button", { class: "link", onclick: () => { location.search = "?qr=1"; } }, "Codes QR à imprimer"),
+      DEMO ? null : el("button", { class: "link", onclick: () => store.logout() }, "Se déconnecter"))
+  );
+}
+
+async function viewSub(sa) {
+  const [machines, suivi, log] = await Promise.all([store.machines(), store.suivi(), store.log()]);
+  const user = store.userName();
+  const info = suivi.find(r => normNum(r.Numero) === sa);
+  if (!info) throw new Error("Sous-ensemble " + sa + " introuvable dans l'onglet Suivi du fichier Excel.");
+
+  const saved = localStorage.getItem("konos.machine");
+  const sel = el("select", { onchange: () => { localStorage.setItem("konos.machine", sel.value); renderAction(); } },
+    el("option", { value: "" }, "— Choisir la machine —"),
+    machines.map(m => el("option", { value: m, selected: m === saved ? "selected" : false }, m)));
+  const action = el("div");
+  show(el("div", { class: "card" },
+        el("div", { class: "num" }, sa), el("h1", null, String(info.Systeme)),
+        el("label", null, "Machine"), sel),
+       action,
+       el("button", { class: "link noprint", onclick: () => go("") }, "← Accueil"));
+
+  function renderAction() {
+    clearInterval(timer);
+    const machine = sel.value;
+    if (!machine) { action.replaceChildren(); return; }
+    const row = suivi.find(r => normNum(r.Numero) === sa && String(r.Machine) === machine);
+    const restant = row && !isBlank(row.Restant_h) ? Number(row.Restant_h) : null;
+    const open = openPunch(log, sa, machine, user);
+
+    if (!open) {
+      const btn = el("button", { class: "in", onclick: async () => {
+        btn.disabled = true; btn.textContent = "Enregistrement…";
+        try {
+          const now = new Date();
+          await store.addLog([String(now.getTime()) + "-" + Math.floor(Math.random() * 1e4), sa, machine, user, toSerial(now), "", ""]);
+          await viewSub(sa);
+        } catch (e) { showError(e); }
+      } }, "PUNCH-IN");
+      action.replaceChildren(el("div", { class: "card" },
+        el("h2", null, "Temps estimé restant"), el("div", { class: "big" }, fmtHours(restant)),
+        el("div", { class: "muted" }, "Estimé : " + fmtHours(row && !isBlank(row.Estime_h) ? Number(row.Estime_h) : null) +
+                                       " — passé : " + fmtHours(row ? Number(row.Passe_h) || 0 : 0))), btn);
+      return;
+    }
+
+    const startSerial = Number(open.Entree);
+    const elapsedSec = () => (toSerial(new Date()) - startSerial) * 86400;
+    const clock = el("div", { class: "big" }, fmtClock(elapsedSec()));
+    timer = setInterval(() => { clock.textContent = fmtClock(elapsedSec()); }, 1000);
+    const btn = el("button", { class: "out", onclick: async () => {
+      btn.disabled = true; btn.textContent = "Enregistrement…";
+      try {
+        // Re-read the log so the row index is current even if other people punched meanwhile.
+        const fresh = (await store.log()).find(r => String(r.ID) === String(open.ID));
+        if (!fresh) throw new Error("Ligne de punch introuvable dans le Log.");
+        if (!isBlank(fresh.Sortie)) throw new Error("Ce punch est déjà fermé.");
+        const out = toSerial(new Date());
+        const hours = Math.round((out - startSerial) * 24 * 100) / 100;
+        await store.closeLog(fresh._index, out, hours);
+        viewDone(sa, String(info.Systeme), machine, hours);
+      } catch (e) { showError(e); }
+    } }, "PUNCH-OUT");
+    action.replaceChildren(el("div", { class: "card" },
+      el("h2", null, "Temps passé sur cette période"), clock,
+      el("div", { class: "muted" }, "Entrée : " + fmtSerial(startSerial))), btn);
+  }
+  renderAction();
+}
+
+function viewDone(sa, systeme, machine, hours) {
+  show(el("div", { class: "card" },
+        el("h2", null, "Punch-out enregistré"),
+        el("div", { class: "num" }, sa), el("h1", null, systeme),
+        el("div", { class: "muted" }, machine),
+        el("div", { class: "big" }, fmtHours(hours)),
+        el("div", { class: "muted" }, "passé sur cette période d'assemblage")),
+       el("button", { class: "plain", onclick: () => go("") }, "Scanner un autre sous-ensemble"));
+}
+
+async function viewQr() {
+  await loadScript(CONFIG.qrCdn);
+  const suivi = await store.suivi();
+  const seen = new Set(), cells = [];
+  const baseUrl = location.origin + location.pathname;
+  for (const r of suivi) {
+    const n = normNum(r.Numero);
+    if (seen.has(n)) continue; seen.add(n);
+    const qr = qrcode(0, "M"); qr.addData(baseUrl + "?sa=" + n); qr.make();
+    const img = el("img", { src: qr.createDataURL(10, 20), alt: "QR " + n });
+    cells.push(el("div", { class: "qrcell" }, img, el("div", null, el("b", null, n)), el("div", null, String(r.Systeme)),
+      el("a", { class: "noprint", href: img.src, download: "QR_" + n + ".gif" }, "Télécharger")));
+  }
+  show(el("div", { class: "card noprint" }, el("h1", null, "Codes QR des sous-ensembles"),
+        el("p", { class: "muted" }, "Chaque code pointe vers " + baseUrl + "?sa=NUMÉRO. Générer ces codes seulement depuis l'adresse finale de la page."),
+        el("button", { class: "plain", onclick: () => window.print() }, "Imprimer")),
+       el("div", { class: "qrgrid" }, cells),
+       el("button", { class: "link noprint", onclick: () => { location.search = ""; } }, "← Accueil"));
+}
+
+async function route() {
+  try {
+    const p = new URLSearchParams(location.search);
+    if (p.get("qr")) return await viewQr();
+    const sa = p.get("sa");
+    if (sa) return await viewSub(normNum(sa)); else return await viewHome();
+  } catch (e) { showError(e); }
+}
+
+(async function main() {
+  try {
+    document.getElementById("demo").hidden = !DEMO;
+    // Keep the scanned sub-assembly across the Microsoft sign-in redirect.
+    if (params.get("sa")) sessionStorage.setItem("konos.pendingSa", params.get("sa"));
+    const signedIn = await store.init();
+    if (!signedIn) {
+      show(el("div", { class: "card" }, el("h1", null, "Punch d'assemblage"),
+             el("p", { class: "muted" }, "Connectez-vous avec votre compte Microsoft 365 KONOS.")),
+           el("button", { class: "plain", onclick: () => store.login() }, "Se connecter"));
+      return;
+    }
+    document.getElementById("who").textContent = store.userName();
+    const pending = sessionStorage.getItem("konos.pendingSa");
+    sessionStorage.removeItem("konos.pendingSa");
+    if (pending && !new URLSearchParams(location.search).get("sa") && !params.get("qr"))
+      history.replaceState(null, "", location.pathname + "?sa=" + encodeURIComponent(pending));
+    await route();
+  } catch (e) { showError(e); }
+})();
+</script>
+</body>
+</html>
